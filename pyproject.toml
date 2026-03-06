@@ -1,0 +1,17 @@
+[project]
+name = "redmine-wiki-mcp"
+version = "0.1.0"
+description = "Read-only MCP server for Redmine Wiki (search + fetch pages)."
+requires-python = ">=3.11"
+dependencies = [
+  "fastmcp>=0.4.0",
+  "httpx>=0.27.0",
+  "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+redmine-wiki-mcp = "redmine_wiki_mcp.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

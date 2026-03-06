@@ -1,0 +1,15 @@
+# Python packaging
+*.egg-info/
+build/
+dist/
+
+# Virtualenv
+.venv/
+venv/
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
