@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
@@ -28,9 +31,30 @@ EXTRA_ALLOWED_ORIGINS = {
 REDMINE_BASE_URL = os.environ.get("REDMINE_BASE_URL", "").rstrip("/")
 REDMINE_API_KEY = os.environ.get("REDMINE_API_KEY", "")
 REDMINE_VERIFY_SSL = os.getenv("REDMINE_VERIFY_SSL", "1").lower() not in {"0", "false", "no"}
-DEFAULT_SEARCH_SCOPE = os.getenv("REDMINE_SEARCH_SCOPE", "all")  # all | my_project | subprojects
 REDMINE_BASIC_USER = os.getenv("REDMINE_BASIC_USER", "")
 REDMINE_BASIC_PASS = os.getenv("REDMINE_BASIC_PASS", "")
+
+
+def _default_index_dir() -> Path:
+    """
+    Resolve a practical default index directory.
+    - Respect explicit INDEX_DIR if set.
+    - Prefer current working directory's ./indices (works in docker WORKDIR=/app and local repo root).
+    - Fallback to legacy path relative to this module for backward compatibility.
+    """
+    configured = os.getenv("INDEX_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+
+    cwd_indices = (Path.cwd() / "indices").resolve()
+    if cwd_indices.exists():
+        return cwd_indices
+
+    legacy = (Path(__file__).resolve().parent.parent.parent / "indices").resolve()
+    return legacy
+
+
+INDEX_DIR = _default_index_dir()
 
 
 # Hard safety: do not start without required config
@@ -42,6 +66,28 @@ if not REDMINE_BASE_URL or not REDMINE_API_KEY:
 def _enc(s: str) -> str:
     # URL-encode wiki titles (handles spaces/symbols safely)
     return quote(str(s), safe="")
+
+
+def _is_deleted_wiki_page(page: Any) -> bool:
+    """
+    Redmine wiki index can include pages marked as deleted with a trash icon.
+    Filter those entries out from list responses.
+    """
+    if not isinstance(page, dict):
+        return False
+    if page.get("deleted") is True:
+        return True
+
+    raw_title = page.get("title") or page.get("name") or ""
+    title = unicodedata.normalize("NFKC", str(raw_title)).lstrip()
+    lower = title.lower()
+
+    # Most Redmine instances mark deleted wiki pages with a leading trash icon.
+    return (
+        title.startswith("\U0001F5D1")
+        or lower.startswith("&#x1f5d1;")
+        or lower.startswith(":wastebasket:")
+    )
 
 
 @dataclass(frozen=True)
@@ -77,51 +123,34 @@ def _get_json(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, A
     return r.json()
 
 
+def _resolve_wiki_title_case_insensitive(project: str, title: str) -> Optional[str]:
+    """
+    Resolve a wiki title by case-insensitive match using the project wiki index.
+    Returns the canonical title from Redmine if found.
+    """
+    wanted = str(title).strip().casefold()
+    if not wanted:
+        return None
+
+    data = _get_json(f"/projects/{_enc(project)}/wiki/index.json")
+    pages = data.get("wiki_pages")
+    if not isinstance(pages, list):
+        return None
+
+    for page in pages:
+        if not isinstance(page, dict) or _is_deleted_wiki_page(page):
+            continue
+        candidate = str(page.get("title") or "").strip()
+        if candidate and candidate.casefold() == wanted:
+            return candidate
+    return None
+
+
 # ----------------------------
 # MCP server (read-only tools)
 # ----------------------------
 
 mcp = FastMCP("redmine-wiki (read-only)")
-
-
-@mcp.tool()
-def search_wiki(
-    q: str,
-    scope: str = DEFAULT_SEARCH_SCOPE,
-    titles_only: bool = False,
-    all_words: bool = False,
-    limit: int = 25,
-    offset: int = 0,
-) -> dict[str, Any]:
-    """
-    Search Redmine and return wiki-page hits.
-    Backed by Redmine Search API: GET /search.json?q=...&wiki_pages=1
-    """
-    params = {
-        "q": q,
-        "wiki_pages": 1,
-        "scope": scope,
-        "titles_only": 1 if titles_only else 0,
-        "all_words": 1 if all_words else 0,
-        "limit": max(1, min(limit, 100)),
-        "offset": max(0, offset),
-    }
-
-    data = _get_json("/search.json", params=params)
-
-    results = data.get("results") or []
-    # best-effort ensure wiki only
-    results = [
-        r for r in results
-        if isinstance(r, dict) and "wiki" in str(r.get("type", "")).lower()
-    ]
-
-    return {
-        "total_count": data.get("total_count"),
-        "offset": data.get("offset"),
-        "limit": data.get("limit"),
-        "results": results,
-    }
 
 
 @mcp.tool()
@@ -131,6 +160,12 @@ def list_wiki_pages(project: str) -> dict[str, Any]:
     GET /projects/:project/wiki/index.json
     """
     data = _get_json(f"/projects/{_enc(project)}/wiki/index.json")
+    pages = data.get("wiki_pages")
+    if isinstance(pages, list):
+        filtered = [p for p in pages if not _is_deleted_wiki_page(p)]
+        data["wiki_pages"] = filtered
+        if isinstance(data.get("total_count"), int):
+            data["total_count"] = len(filtered)
     return data
 
 
@@ -149,12 +184,28 @@ def get_wiki_page(
       GET /projects/:project/wiki/:title/:version.json
     Supports ?include=attachments.
     """
-    base = f"/projects/{_enc(project)}/wiki/{_enc(title)}"
-    if version is not None:
-        base = f"{base}/{int(version)}"
-
     params = {"include": "attachments"} if include_attachments else None
-    data = _get_json(f"{base}.json", params=params)
+    resolved_title = title
+
+    def _build_wiki_path(page_title: str) -> str:
+        base = f"/projects/{_enc(project)}/wiki/{_enc(page_title)}"
+        if version is not None:
+            return f"{base}/{int(version)}.json"
+        return f"{base}.json"
+
+    try:
+        data = _get_json(_build_wiki_path(title), params=params)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status != 404:
+            raise
+
+        matched_title = _resolve_wiki_title_case_insensitive(project, title)
+        if not matched_title or matched_title == title:
+            raise
+
+        resolved_title = matched_title
+        data = _get_json(_build_wiki_path(resolved_title), params=params)
 
     page = data.get("wiki_page", data)
 
@@ -165,7 +216,8 @@ def get_wiki_page(
         truncated = True
 
     page["_text_truncated"] = truncated
-    page["_source"] = f"{REDMINE_BASE_URL}/projects/{project}/wiki/{title}"
+    canonical_title = str(page.get("title") or resolved_title)
+    page["_source"] = f"{REDMINE_BASE_URL}/projects/{project}/wiki/{canonical_title}"
     return page
 
 
@@ -176,6 +228,111 @@ def get_attachment_meta(attachment_id: int) -> dict[str, Any]:
     The response includes content_url for downloading the actual file.
     """
     return _get_json(f"/attachments/{int(attachment_id)}.json")
+
+
+def _safe_project_to_path(project: str) -> Path:
+    # allow only simple names to avoid path traversal
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", project):
+        raise ValueError("Invalid project name.")
+    p = (INDEX_DIR / f"{project}.md").resolve()
+    if not str(p).startswith(str(INDEX_DIR)):
+        raise ValueError("Invalid path.")
+    if not p.exists():
+        raise FileNotFoundError(f"No index file found for project '{project}' at {p}")
+    return p
+
+
+def _read_index(project: str) -> str:
+    p = _safe_project_to_path(project)
+    return p.read_text(encoding="utf-8")
+
+
+def _split_sections(md: str) -> list[tuple[str, str]]:
+    """
+    Split by H2 headings: lines starting with '## '.
+    Returns [(section_title, section_body_markdown), ...]
+    """
+    lines = md.splitlines()
+    sections: list[tuple[str, list[str]]] = []
+    current_title = "ROOT"
+    current_body: list[str] = []
+
+    for line in lines:
+        if line.startswith("## "):
+            # flush previous
+            sections.append((current_title, current_body))
+            current_title = line[3:].strip()
+            current_body = []
+        else:
+            current_body.append(line)
+
+    sections.append((current_title, current_body))
+    # convert bodies to strings
+    return [(t, "\n".join(b).strip()) for (t, b) in sections if t]
+
+
+@mcp.tool()
+def list_index_sections(project: str) -> dict[str, Any]:
+    """
+    Lists available section headings in indices/<project>.md.
+    """
+    md = _read_index(project)
+    sections = _split_sections(md)
+    titles = [t for (t, _body) in sections if t != "ROOT"]
+    return {"project": project, "sections": titles, "count": len(titles)}
+
+
+@mcp.tool()
+def get_index_section(project: str, section: str, max_chars: int = 12000) -> dict[str, Any]:
+    """
+    Returns a single section's markdown (bounded) from indices/<project>.md.
+    """
+    md = _read_index(project)
+    sections = _split_sections(md)
+
+    # exact match first; fallback: case-insensitive
+    body = None
+    for t, b in sections:
+        if t == section:
+            body = b
+            break
+    if body is None:
+        for t, b in sections:
+            if t.lower() == section.lower():
+                body = b
+                section = t
+                break
+
+    if body is None:
+        return {"project": project, "section": section, "found": False}
+
+    truncated = False
+    if len(body) > max_chars:
+        body = body[:max_chars]
+        truncated = True
+
+    return {"project": project, "section": section, "found": True, "truncated": truncated, "markdown": body}
+
+
+@mcp.tool()
+def get_index_chunk(project: str, offset: int = 0, max_chars: int = 12000) -> dict[str, Any]:
+    """
+    Returns a raw markdown slice from indices/<project>.md (bounded).
+    Useful when you don't know which section to fetch.
+    """
+    md = _read_index(project)
+    offset = max(0, int(offset))
+    max_chars = max(500, min(int(max_chars), 30000))
+
+    chunk = md[offset: offset + max_chars]
+    return {
+        "project": project,
+        "offset": offset,
+        "max_chars": max_chars,
+        "returned_chars": len(chunk),
+        "has_more": (offset + max_chars) < len(md),
+        "markdown": chunk,
+    }
 
 
 # ----------------------------

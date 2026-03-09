@@ -5,6 +5,7 @@ RUN useradd -m -u 10001 mcpuser
 
 COPY pyproject.toml /app/pyproject.toml
 COPY src/ /app/src/
+COPY indices/ /app/indices/
 RUN pip install --no-cache-dir -U pip && pip install --no-cache-dir .
 
 USER mcpuser

@@ -7,7 +7,7 @@ services:
       REDMINE_BASE_URL: "${REDMINE_BASE_URL}"
       REDMINE_API_KEY: "${REDMINE_API_KEY}"
       REDMINE_VERIFY_SSL: "1"
-      REDMINE_SEARCH_SCOPE: "all"
+      INDEX_DIR: "/app/indices"
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "6767"
       MCP_PATH: "/mcp"
