@@ -123,6 +123,32 @@ def _get_json(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, A
     return r.json()
 
 
+def _truncate(text: Any, max_chars: int) -> tuple[str, bool]:
+    value = "" if text is None else (text if isinstance(text, str) else str(text))
+    limit = max(0, int(max_chars))
+    if len(value) > limit:
+        return value[:limit], True
+    return value, False
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _compact_named_ref(value: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(value, dict):
+        return None
+    if "id" not in value or "name" not in value:
+        return None
+    name = value.get("name")
+    if name is None:
+        return None
+    return {"id": _to_int(value.get("id")), "name": str(name)}
+
+
 def _resolve_wiki_title_case_insensitive(project: str, title: str) -> Optional[str]:
     """
     Resolve a wiki title by case-insensitive match using the project wiki index.
@@ -228,6 +254,120 @@ def get_attachment_meta(attachment_id: int) -> dict[str, Any]:
     The response includes content_url for downloading the actual file.
     """
     return _get_json(f"/attachments/{int(attachment_id)}.json")
+
+
+@mcp.tool()
+def get_issue(
+    issue_id: int,
+    include_journals: bool = True,
+    include_attachments: bool = True,
+    max_description_chars: int = 20000,
+    max_journal_chars: int = 4000,
+    max_journals: int = 50,
+) -> dict[str, Any]:
+    """
+    Fetch a Redmine issue by global numeric issue ID (for example 12345):
+      GET /issues/:id.json
+
+    Example input JSON:
+      {"issue_id": 12345, "include_journals": true, "include_attachments": true}
+
+    Attachments include downloadable content_url values; images is a filtered image/* subset.
+    """
+    issue_id = _to_int(issue_id)
+    max_description_chars = max(0, min(_to_int(max_description_chars, 20000), 100000))
+    max_journal_chars = max(0, min(_to_int(max_journal_chars, 4000), 20000))
+    max_journals = max(0, min(_to_int(max_journals, 50), 200))
+
+    include_parts: list[str] = []
+    if include_attachments:
+        include_parts.append("attachments")
+    if include_journals:
+        include_parts.append("journals")
+    params = {"include": ",".join(include_parts)} if include_parts else None
+
+    try:
+        data = _get_json(f"/issues/{issue_id}.json", params=params)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 404:
+            raise RuntimeError("Issue not found or not visible") from exc
+        if status in {401, 403}:
+            raise RuntimeError("Unauthorized/forbidden - check API key, basic auth, or permissions") from exc
+        raise
+
+    issue = data.get("issue", data)
+    if not isinstance(issue, dict):
+        raise RuntimeError("Unexpected Redmine response for issue lookup")
+
+    resolved_id = _to_int(issue.get("id"), issue_id)
+    description, description_truncated = _truncate(issue.get("description"), max_description_chars)
+    result: dict[str, Any] = {
+        "id": resolved_id,
+        "subject": str(issue.get("subject") or ""),
+        "description": description,
+        "_description_truncated": description_truncated,
+        "created_on": str(issue.get("created_on") or ""),
+        "updated_on": str(issue.get("updated_on") or ""),
+        "_source": f"{REDMINE_BASE_URL}/issues/{resolved_id}",
+    }
+
+    for key in ("project", "tracker", "status", "priority", "author", "assigned_to"):
+        ref = _compact_named_ref(issue.get(key))
+        if ref is not None:
+            result[key] = ref
+
+    if include_attachments:
+        attachments: list[dict[str, Any]] = []
+        images: list[dict[str, Any]] = []
+        raw_attachments = issue.get("attachments")
+        if isinstance(raw_attachments, list):
+            for att in raw_attachments:
+                if not isinstance(att, dict):
+                    continue
+                item: dict[str, Any] = {
+                    "id": _to_int(att.get("id")),
+                    "filename": str(att.get("filename") or ""),
+                    "content_type": str(att.get("content_type") or ""),
+                    "filesize": _to_int(att.get("filesize")),
+                    "content_url": str(att.get("content_url") or ""),
+                    "description": str(att.get("description") or ""),
+                    "created_on": str(att.get("created_on") or ""),
+                }
+                author = _compact_named_ref(att.get("author"))
+                if author is not None:
+                    item["author"] = author
+                attachments.append(item)
+                if item["content_type"].lower().startswith("image/"):
+                    images.append(item)
+        result["attachments"] = attachments
+        result["images"] = images
+
+    if include_journals:
+        journals: list[dict[str, Any]] = []
+        raw_journals = issue.get("journals")
+        if isinstance(raw_journals, list):
+            ordered = sorted(
+                [j for j in raw_journals if isinstance(j, dict)],
+                key=lambda j: str(j.get("created_on") or ""),
+                reverse=True,
+            )
+            for journal in ordered[:max_journals]:
+                notes, notes_truncated = _truncate(journal.get("notes"), max_journal_chars)
+                journal_item: dict[str, Any] = {
+                    "id": _to_int(journal.get("id")),
+                    "created_on": str(journal.get("created_on") or ""),
+                    "notes": notes,
+                    "_notes_truncated": notes_truncated,
+                    "details": journal.get("details", []),
+                }
+                user = _compact_named_ref(journal.get("user"))
+                if user is not None:
+                    journal_item["user"] = user
+                journals.append(journal_item)
+        result["journals"] = journals
+
+    return result
 
 
 def _safe_project_to_path(project: str) -> Path:
