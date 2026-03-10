@@ -2,70 +2,42 @@
 
 Read-only MCP server for Redmine Wiki and local markdown indices.
 
-This project exposes Redmine wiki data as MCP tools so clients like Claude Code can query wiki pages, attachments, and local index files.
+## Packaging Model
+
+This project is packaged for **local clone + local Docker build**.
+
+1. No PyPI publishing.
+2. No Docker registry publishing.
+3. Claude Code launches the server via `docker run` in stdio mode.
 
 ## What This Server Does
 
 The server provides two data paths:
 
-1. Live Redmine API data (current wiki content).
-2. Local `indices/*.md` summaries (faster discovery/navigation).
-
-It includes:
-
-1. Read-only Redmine access via API key (and optional Basic Auth).
-2. Filter for deleted wiki pages marked with trash-can prefixes.
-3. Case-insensitive wiki page lookup fallback in `get_wiki_page`.
-4. Origin validation middleware for HTTP requests.
-
-## MCP Tools
-
-1. `list_wiki_pages(project)`
-Returns all active wiki pages for a project (deleted markers excluded).
-
-2. `get_wiki_page(project, title, include_attachments=True, version=None, max_chars=20000)`
-Returns a single wiki page body. On 404, retries with case-insensitive title resolution.
-
-3. `get_attachment_meta(attachment_id)`
-Returns metadata for one Redmine attachment (`content_url`, filename, etc.).
-
-4. `list_index_sections(project)`
-Returns H2 section headings from `indices/<project>.md`.
-
-5. `get_index_section(project, section, max_chars=12000)`
-Returns one section body from the local index file.
-
-6. `get_index_chunk(project, offset=0, max_chars=12000)`
-Returns a raw chunk from local index markdown.
-
-## Project Structure
-
-```text
-src/redmine_wiki_mcp/server.py   # MCP server + tools
-src/redmine_wiki_mcp/cli.py      # CLI client for calling MCP tools
-indices/                          # Local summary markdown files
-docker-compose.yml
-Dockerfile
-```
+1. Live Redmine API data (current wiki and issue content).
+2. Local `indices/*.md` summaries for faster discovery/navigation.
 
 ## Requirements
 
-1. Python 3.11+
-2. Redmine URL and read-only API key
-3. Optional: Docker / Docker Desktop
+1. Docker
+2. Claude Code CLI (`claude`)
+3. Redmine URL and read-only API key
+4. Local clone of this repository
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set required values.
+Copy `.env.example` to `.env` and set required values:
 
 ```bash
 cp .env.example .env
 ```
 
+Use plain `KEY=value` entries (no wrapping quotes) for Docker `--env-file` compatibility.
+
 Required:
 
-1. `REDMINE_BASE_URL` (example: `https://redmine.example.com`)
-2. `REDMINE_API_KEY` (read-only preferred)
+1. `REDMINE_BASE_URL`
+2. `REDMINE_API_KEY`
 
 Optional:
 
@@ -73,25 +45,79 @@ Optional:
 2. `REDMINE_BASIC_USER`
 3. `REDMINE_BASIC_PASS`
 4. `INDEX_DIR` (defaults to `./indices` when available)
-5. `MCP_HOST` (default `127.0.0.1`)
-6. `MCP_PORT` (default `6767`)
-7. `MCP_PATH` (default `/mcp`)
-8. `ALLOWED_ORIGINS` (comma-separated list for browser-origin allowlist)
+5. `ALLOWED_ORIGINS` (for HTTP mode origin allowlist)
+6. `MCP_HOST`, `MCP_PORT`, `MCP_PATH` (HTTP mode defaults)
 
-## Setup and Run
+## Claude Code Quickstart
 
-### Option A: Docker (Linux/macOS/Windows)
+### Linux/macOS
 
-Works the same on all OSes with Docker installed.
+```bash
+./scripts/setup-claude-mcp.sh
+claude mcp list
+```
+
+### Windows PowerShell
+
+```powershell
+.\scripts\setup-claude-mcp.ps1
+claude mcp list
+```
+
+What the setup script does:
+
+1. Validates `docker` and `claude` are installed.
+2. Validates `.env` and required keys.
+3. Builds `redmine-wiki-mcp:local`.
+4. Registers MCP server `redmine-wiki-mcp` in Claude Code.
+
+## Update or Remove Registration
+
+Re-run setup to update idempotently:
+
+```bash
+./scripts/setup-claude-mcp.sh
+```
+
+Remove registration:
+
+```bash
+./scripts/setup-claude-mcp.sh --remove
+```
+
+PowerShell remove:
+
+```powershell
+.\scripts\setup-claude-mcp.ps1 -Remove
+```
+
+## Runtime Commands
+
+The default command now starts stdio transport:
+
+```bash
+redmine-wiki-mcp
+```
+
+Explicit commands:
+
+```bash
+redmine-wiki-mcp serve stdio
+redmine-wiki-mcp serve http --host 127.0.0.1 --port 6767 --path /mcp
+```
+
+## Optional HTTP Mode (Daemon-style)
+
+Use Docker Compose when you want a persistent HTTP endpoint:
 
 ```bash
 docker compose up --build -d
 ```
 
-Server endpoints:
+Endpoints:
 
 1. MCP: `http://127.0.0.1:6767/mcp`
-2. Health check: `http://127.0.0.1:6767/healthz`
+2. Health: `http://127.0.0.1:6767/healthz`
 
 Stop:
 
@@ -99,103 +125,40 @@ Stop:
 docker compose down
 ```
 
-### Option B: Local (Linux/macOS)
+Manual Docker run (HTTP mode):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -e .
-set -a
-source .env
-set +a
-redmine-wiki-mcp
+docker build -t redmine-wiki-mcp:local .
+docker run --rm -p 127.0.0.1:6767:6767 --env-file .env redmine-wiki-mcp:local \
+  redmine-wiki-mcp serve http --host 0.0.0.0 --port 6767 --path /mcp
 ```
 
-### Option C: Local (Windows PowerShell)
+## MCP Tools
 
-```powershell
-py -3.11 -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install --upgrade pip
-pip install -e .
-Copy-Item .env.example .env
-```
-
-Set env vars in the current shell (or use your own secret manager):
-
-```powershell
-$env:REDMINE_BASE_URL = "https://redmine.example.com"
-$env:REDMINE_API_KEY = "YOUR_READONLY_KEY"
-$env:MCP_HOST = "127.0.0.1"
-$env:MCP_PORT = "6767"
-$env:MCP_PATH = "/mcp"
-redmine-wiki-mcp
-```
-
-## Using the CLI Tool Client
-
-This repo includes a CLI wrapper that sends MCP tool requests over HTTP:
-
-```bash
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp list-tools
-```
-
-Examples:
-
-```bash
-# Live Redmine tools
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp list-wiki-pages --project version9
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp get-wiki-page --project version9 --title Workflow
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp get-attachment-meta --attachment-id 12345
-
-# Local index tools
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp list-index-sections --project version9
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp get-index-section --project version9 --section "Specifications — Auctions, VIR & Simulcast"
-redmine-wiki-mcp-cli --server-url http://127.0.0.1:6767/mcp get-index-chunk --project version9 --offset 0 --max-chars 12000
-```
-
-Common CLI flags:
-
-1. `--timeout 30`
-2. `--raw` (print full MCP `CallToolResult`)
-
-## Recommended Usage Flow
-
-For fast topic discovery:
-
-1. `list_index_sections`
-2. `get_index_section`
-3. Select candidate page titles
-
-For authoritative content:
-
-1. `get_wiki_page` per selected title
-2. `get_attachment_meta` for attachment IDs from page results
-
-For broad title matching:
-
-1. `list_wiki_pages`
-2. Filter titles client-side (for example by `vir`, `api`, etc.)
+1. `list_wiki_pages(project)`
+2. `get_wiki_page(project, title, include_attachments=True, version=None, max_chars=20000)`
+3. `get_attachment_meta(attachment_id)`
+4. `get_issue(issue_id, include_journals=True, include_attachments=True, max_description_chars=20000, max_journal_chars=4000, max_journals=50)`
+5. `list_index_sections(project)`
+6. `get_index_section(project, section, max_chars=12000)`
+7. `get_index_chunk(project, offset=0, max_chars=12000)`
 
 ## Troubleshooting
 
-1. Error: `No index file found for project ... at /usr/local/lib/python3.12/indices/...`
-Set `INDEX_DIR` explicitly (Docker compose already sets `/app/indices`), then restart.
+1. `Missing required environment variable(s)`:
+Ensure `.env` has `REDMINE_BASE_URL` and `REDMINE_API_KEY`.
 
-2. Error: tool result exceeds max tokens in client
-This is client output-size limiting, not necessarily server failure. Use:
-`get_index_section`, `get_index_chunk`, or run `redmine-wiki-mcp-cli` and filter locally.
+2. `No index file found for project ...`:
+Set `INDEX_DIR` explicitly or ensure `indices/<project>.md` exists.
 
-3. Error: `Forbidden: invalid Origin`
-Set `ALLOWED_ORIGINS` to include your client origin, or use localhost origins.
+3. `Forbidden: invalid Origin` (HTTP mode):
+Set `ALLOWED_ORIGINS` to include the client origin.
 
-4. Error: DNS / connection failures to Redmine
-Check network access from runtime environment, `REDMINE_BASE_URL`, SSL setting, and credentials.
+4. Claude registration conflicts:
+Re-run setup script; it removes and re-adds the MCP entry.
 
 ## Security Notes
 
-1. Use a read-only Redmine API key (API calls here are only read-only, but that is for added security).
+1. Use a read-only Redmine API key.
 2. Do not commit `.env` with real credentials.
-3. Keep `REDMINE_VERIFY_SSL=1` in production unless you have a known internal-cert requirement.
-
+3. Keep `REDMINE_VERIFY_SSL=1` in production unless you have known internal cert requirements.

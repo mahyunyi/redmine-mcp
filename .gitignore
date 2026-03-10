@@ -16,3 +16,4 @@ __pycache__/
 
 # Extras
 src/redmine_wiki_mcp/cli.py
+.serena/
