@@ -143,6 +143,8 @@ docker run --rm -p 127.0.0.1:6767:6767 --env-file .env redmine-wiki-mcp:local \
 6. `get_index_section(project, section, max_chars=12000)`
 7. `get_index_chunk(project, offset=0, max_chars=12000)`
 
+`get_issue` includes a computed `commit_name` field in the format `Issue <id> - <subject>`.
+
 ## Troubleshooting
 
 1. `Missing required environment variable(s)`:

@@ -243,6 +243,10 @@ def _compact_named_ref(value: Any) -> Optional[dict[str, Any]]:
     return {"id": _to_int(value.get("id")), "name": str(name)}
 
 
+def _build_issue_commit_name(issue_id: int, subject: str) -> str:
+    return f"Issue {int(issue_id)} - {subject}"
+
+
 def _resolve_wiki_title_case_insensitive(project: str, title: str) -> Optional[str]:
     """
     Resolve a wiki title by case-insensitive match using the project wiki index.
@@ -396,10 +400,12 @@ def get_issue(
         raise RuntimeError("Unexpected Redmine response for issue lookup")
 
     resolved_id = _to_int(issue.get("id"), issue_id)
+    subject = str(issue.get("subject") or "").strip()
     description, description_truncated = _truncate(issue.get("description"), max_description_chars)
     result: dict[str, Any] = {
         "id": resolved_id,
-        "subject": str(issue.get("subject") or ""),
+        "subject": subject,
+        "commit_name": _build_issue_commit_name(resolved_id, subject),
         "description": description,
         "_description_truncated": description_truncated,
         "created_on": str(issue.get("created_on") or ""),
