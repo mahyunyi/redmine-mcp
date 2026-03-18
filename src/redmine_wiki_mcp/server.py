@@ -17,22 +17,42 @@ from starlette.responses import JSONResponse
 # Config
 # ----------------------------
 
+
+def _clean_env_value(value: str) -> str:
+    """
+    Docker --env-file keeps quotes as literal characters, unlike shell source.
+    Normalize both styles by stripping one matching wrapping quote pair.
+    """
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1]
+    return text
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _clean_env_value(os.getenv(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 DEFAULT_HOST = os.getenv("MCP_HOST", "127.0.0.1")
-DEFAULT_PORT = int(os.getenv("MCP_PORT", "6767"))
+DEFAULT_PORT = _env_int("MCP_PORT", 6767)
 DEFAULT_PATH = os.getenv("MCP_PATH", "/mcp")
 
-# Comma-separated extra origins; example:
-# ALLOWED_ORIGINS="https://claude.company.com,http://localhost:1234"
-EXTRA_ALLOWED_ORIGINS = {
-    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
-}
 
-# Redmine config
-REDMINE_BASE_URL = os.environ.get("REDMINE_BASE_URL", "").rstrip("/")
-REDMINE_API_KEY = os.environ.get("REDMINE_API_KEY", "")
-REDMINE_VERIFY_SSL = os.getenv("REDMINE_VERIFY_SSL", "1").lower() not in {"0", "false", "no"}
-REDMINE_BASIC_USER = os.getenv("REDMINE_BASIC_USER", "")
-REDMINE_BASIC_PASS = os.getenv("REDMINE_BASIC_PASS", "")
+def _env_truthy(value: str) -> bool:
+    return _clean_env_value(value).lower() not in {"0", "false", "no"}
+
+
+def _allowed_origins_from_env() -> set[str]:
+    # Comma-separated origins; example:
+    # ALLOWED_ORIGINS="https://claude.company.com,http://localhost:1234"
+    raw = _clean_env_value(os.getenv("ALLOWED_ORIGINS", ""))
+    return {_clean_env_value(origin).strip() for origin in raw.split(",") if _clean_env_value(origin).strip()}
 
 
 def _default_index_dir() -> Path:
@@ -42,7 +62,7 @@ def _default_index_dir() -> Path:
     - Prefer current working directory's ./indices (works in docker WORKDIR=/app and local repo root).
     - Fallback to legacy path relative to this module for backward compatibility.
     """
-    configured = os.getenv("INDEX_DIR")
+    configured = _clean_env_value(os.getenv("INDEX_DIR", ""))
     if configured:
         return Path(configured).expanduser().resolve()
 
@@ -52,15 +72,6 @@ def _default_index_dir() -> Path:
 
     legacy = (Path(__file__).resolve().parent.parent.parent / "indices").resolve()
     return legacy
-
-
-INDEX_DIR = _default_index_dir()
-
-
-# Hard safety: do not start without required config
-if not REDMINE_BASE_URL or not REDMINE_API_KEY:
-    # This is module-level so container logs show the reason immediately.
-    raise RuntimeError("Missing REDMINE_BASE_URL or REDMINE_API_KEY env var.")
 
 
 def _enc(s: str) -> str:
@@ -102,23 +113,106 @@ class RedmineClient:
         pass
 
 
-_http = httpx.Client(
-    base_url=REDMINE_BASE_URL,
-    headers={"X-Redmine-API-Key": REDMINE_API_KEY},
-    auth=(REDMINE_BASIC_USER, REDMINE_BASIC_PASS) if REDMINE_BASIC_USER and REDMINE_BASIC_PASS else None,
-    timeout=30.0,
-    verify=REDMINE_VERIFY_SSL,
-)
+@dataclass(frozen=True)
+class RuntimeConfig:
+    base_url: str
+    api_key: str
+    verify_ssl: bool
+    basic_user: str
+    basic_pass: str
+    index_dir: Path
+    allowed_origins: set[str]
 
-redmine = RedmineClient(
-    base_url=REDMINE_BASE_URL,
-    api_key=REDMINE_API_KEY,
-    verify_ssl=REDMINE_VERIFY_SSL,
-)
+
+_runtime_config: RuntimeConfig | None = None
+_http: httpx.Client | None = None
+redmine: RedmineClient | None = None
+
+
+def _load_runtime_config() -> RuntimeConfig:
+    base_url = _clean_env_value(os.environ.get("REDMINE_BASE_URL", "")).rstrip("/")
+    api_key = _clean_env_value(os.environ.get("REDMINE_API_KEY", ""))
+    verify_ssl = _env_truthy(os.getenv("REDMINE_VERIFY_SSL", "1"))
+    basic_user = _clean_env_value(os.getenv("REDMINE_BASIC_USER", ""))
+    basic_pass = _clean_env_value(os.getenv("REDMINE_BASIC_PASS", ""))
+
+    missing: list[str] = []
+    if not base_url:
+        missing.append("REDMINE_BASE_URL")
+    if not api_key:
+        missing.append("REDMINE_API_KEY")
+    if missing:
+        vars_text = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing required environment variable(s): {vars_text}. "
+            "Create .env from .env.example and set required values."
+        )
+    if not re.match(r"^https?://", base_url):
+        raise RuntimeError(
+            "REDMINE_BASE_URL must start with http:// or https:// "
+            f"(current value: {base_url!r})"
+        )
+
+    return RuntimeConfig(
+        base_url=base_url,
+        api_key=api_key,
+        verify_ssl=verify_ssl,
+        basic_user=basic_user,
+        basic_pass=basic_pass,
+        index_dir=_default_index_dir(),
+        allowed_origins=_allowed_origins_from_env(),
+    )
+
+
+def _close_http_client() -> None:
+    global _http
+    if _http is not None:
+        _http.close()
+        _http = None
+
+
+def configure_runtime_from_env() -> RuntimeConfig:
+    global _runtime_config, _http, redmine
+
+    config = _load_runtime_config()
+    _close_http_client()
+    _http = httpx.Client(
+        base_url=config.base_url,
+        headers={"X-Redmine-API-Key": config.api_key},
+        auth=(config.basic_user, config.basic_pass) if config.basic_user and config.basic_pass else None,
+        timeout=30.0,
+        verify=config.verify_ssl,
+    )
+    redmine = RedmineClient(
+        base_url=config.base_url,
+        api_key=config.api_key,
+        verify_ssl=config.verify_ssl,
+    )
+    _runtime_config = config
+    return config
+
+
+def _require_runtime_config() -> RuntimeConfig:
+    if _runtime_config is None:
+        raise RuntimeError(
+            "Runtime is not configured. Start via 'redmine-wiki-mcp serve stdio' or "
+            "'redmine-wiki-mcp serve http'."
+        )
+    return _runtime_config
+
+
+def _require_http_client() -> httpx.Client:
+    client = _http
+    if client is None:
+        raise RuntimeError(
+            "Redmine HTTP client is not initialized. Start the server via the CLI so env config is loaded."
+        )
+    return client
 
 
 def _get_json(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    r = _http.get(path, params=params)
+    client = _require_http_client()
+    r = client.get(path, params=params)
     r.raise_for_status()
     return r.json()
 
@@ -147,6 +241,32 @@ def _compact_named_ref(value: Any) -> Optional[dict[str, Any]]:
     if name is None:
         return None
     return {"id": _to_int(value.get("id")), "name": str(name)}
+
+
+def _build_issue_commit_name(issue_id: int, subject: str) -> str:
+    return f"Issue {int(issue_id)} - {subject}"
+
+
+def _build_issue_branch_tracker_segment(tracker_name: str) -> str:
+    words = str(tracker_name).split(" ")
+    normalized_words = [word.strip().lower().replace("technical", "tech") for word in words]
+    return "".join(normalized_words)
+
+
+def _build_issue_branch_subject_segment(subject: str) -> str:
+    slug = str(subject).strip().lower()
+    slug = re.sub(r"[ ]+", "-", slug)
+    slug = re.sub(r"[^-a-z0-9]", "", slug)
+    slug = re.sub(r"-+", "-", slug)
+    slug = re.sub(r"^-+", "", slug)
+    return slug
+
+
+def _build_issue_branch_name(tracker_name: str, issue_id: int, subject: str) -> str:
+    tracker_segment = _build_issue_branch_tracker_segment(tracker_name)
+    id_segment = str(int(issue_id))
+    subject_segment = _build_issue_branch_subject_segment(subject)
+    return "/".join([tracker_segment, id_segment, subject_segment])
 
 
 def _resolve_wiki_title_case_insensitive(project: str, title: str) -> Optional[str]:
@@ -243,7 +363,8 @@ def get_wiki_page(
 
     page["_text_truncated"] = truncated
     canonical_title = str(page.get("title") or resolved_title)
-    page["_source"] = f"{REDMINE_BASE_URL}/projects/{project}/wiki/{canonical_title}"
+    base_url = _require_runtime_config().base_url
+    page["_source"] = f"{base_url}/projects/{project}/wiki/{canonical_title}"
     return page
 
 
@@ -301,15 +422,20 @@ def get_issue(
         raise RuntimeError("Unexpected Redmine response for issue lookup")
 
     resolved_id = _to_int(issue.get("id"), issue_id)
+    tracker_ref = _compact_named_ref(issue.get("tracker"))
+    tracker_name = str(tracker_ref.get("name") or "") if tracker_ref is not None else ""
+    subject = str(issue.get("subject") or "").strip()
     description, description_truncated = _truncate(issue.get("description"), max_description_chars)
     result: dict[str, Any] = {
         "id": resolved_id,
-        "subject": str(issue.get("subject") or ""),
+        "subject": subject,
+        "commit_name": _build_issue_commit_name(resolved_id, subject),
+        "branch_name": _build_issue_branch_name(tracker_name, resolved_id, subject),
         "description": description,
         "_description_truncated": description_truncated,
         "created_on": str(issue.get("created_on") or ""),
         "updated_on": str(issue.get("updated_on") or ""),
-        "_source": f"{REDMINE_BASE_URL}/issues/{resolved_id}",
+        "_source": f"{_require_runtime_config().base_url}/issues/{resolved_id}",
     }
 
     for key in ("project", "tracker", "status", "priority", "author", "assigned_to"):
@@ -374,9 +500,12 @@ def _safe_project_to_path(project: str) -> Path:
     # allow only simple names to avoid path traversal
     if not re.fullmatch(r"[A-Za-z0-9_-]+", project):
         raise ValueError("Invalid project name.")
-    p = (INDEX_DIR / f"{project}.md").resolve()
-    if not str(p).startswith(str(INDEX_DIR)):
-        raise ValueError("Invalid path.")
+    index_dir = _require_runtime_config().index_dir
+    p = (index_dir / f"{project}.md").resolve()
+    try:
+        p.relative_to(index_dir)
+    except ValueError as exc:
+        raise ValueError("Invalid path.") from exc
     if not p.exists():
         raise FileNotFoundError(f"No index file found for project '{project}' at {p}")
     return p
@@ -486,7 +615,7 @@ def _is_allowed_origin(origin: str) -> bool:
       - localhost / 127.0.0.1 / ::1 (any port)
       - anything explicitly listed in ALLOWED_ORIGINS
     """
-    if origin in EXTRA_ALLOWED_ORIGINS:
+    if origin in _require_runtime_config().allowed_origins:
         return True
 
     try:
@@ -496,9 +625,6 @@ def _is_allowed_origin(origin: str) -> bool:
 
     host = (o.hostname or "").lower()
     return host in {"localhost", "127.0.0.1", "::1"}
-
-
-app = mcp.http_app(path=DEFAULT_PATH)  # FastAPI app mounted at /mcp (customizable)
 
 
 class OriginGuardMiddleware(BaseHTTPMiddleware):
@@ -517,15 +643,52 @@ async def healthz(request):
     return JSONResponse({"ok": True})
 
 
-app.add_middleware(OriginGuardMiddleware)
-app.add_route("/healthz", healthz, methods=["GET"])
+def create_http_app(path: str = DEFAULT_PATH):
+    http_app = mcp.http_app(path=path)
+    http_app.add_middleware(OriginGuardMiddleware)
+    http_app.add_route("/healthz", healthz, methods=["GET"])
+    return http_app
 
 
-def run():
-    print(f"[redmine-wiki-mcp] base_url={REDMINE_BASE_URL} verify_ssl={REDMINE_VERIFY_SSL}")
-    print(f"[redmine-wiki-mcp] api_key_loaded={bool(REDMINE_API_KEY)}")
+app = create_http_app(path=DEFAULT_PATH)
+
+
+def _log_startup(config: RuntimeConfig, transport: str, host: str | None = None, port: int | None = None, path: str | None = None) -> None:
+    print(f"[redmine-wiki-mcp] transport={transport}")
+    if host is not None and port is not None and path is not None:
+        print(f"[redmine-wiki-mcp] endpoint=http://{host}:{port}{path}")
+    print(f"[redmine-wiki-mcp] base_url={config.base_url} verify_ssl={config.verify_ssl}")
+    print(f"[redmine-wiki-mcp] api_key_loaded={bool(config.api_key)}")
+    print(f"[redmine-wiki-mcp] index_dir={config.index_dir}")
+
+
+def serve_stdio() -> None:
+    config = configure_runtime_from_env()
+    _log_startup(config, transport="stdio")
+    mcp.run(transport="stdio")
+
+
+def serve_http(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, path: str = DEFAULT_PATH) -> None:
+    config = configure_runtime_from_env()
+    _log_startup(config, transport="http", host=host, port=port, path=path)
+    http_app = create_http_app(path=path)
     import uvicorn
-    uvicorn.run(app, host=DEFAULT_HOST, port=DEFAULT_PORT)
+    uvicorn.run(http_app, host=host, port=port)
 
 
-__all__ = ["app", "run"]
+def run() -> None:
+    # Backward-compatible alias. Default behavior is now stdio transport.
+    serve_stdio()
+
+
+__all__ = [
+    "DEFAULT_HOST",
+    "DEFAULT_PORT",
+    "DEFAULT_PATH",
+    "app",
+    "configure_runtime_from_env",
+    "create_http_app",
+    "run",
+    "serve_http",
+    "serve_stdio",
+]

@@ -11,10 +11,5 @@ RUN pip install --no-cache-dir -U pip && pip install --no-cache-dir .
 USER mcpuser
 EXPOSE 6767
 
-# In containers, you typically listen on all interfaces,
-# BUT you publish to localhost only on the host (see compose/run command).
-ENV MCP_HOST=0.0.0.0
-ENV MCP_PORT=6767
-ENV MCP_PATH=/mcp
-
+# Default mode is stdio for MCP client launchers (for example Claude Code).
 CMD ["redmine-wiki-mcp"]

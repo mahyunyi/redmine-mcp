@@ -1,13 +1,23 @@
 services:
   redmine-wiki-mcp:
     build: .
+    command:
+      - redmine-wiki-mcp
+      - serve
+      - http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "6767"
+      - --path
+      - /mcp
     ports:
       - "127.0.0.1:6767:6767"
     environment:
       REDMINE_BASE_URL: "${REDMINE_BASE_URL}"
       REDMINE_API_KEY: "${REDMINE_API_KEY}"
       REDMINE_VERIFY_SSL: "1"
+      REDMINE_BASIC_USER: "${REDMINE_BASIC_USER:-}"
+      REDMINE_BASIC_PASS: "${REDMINE_BASIC_PASS:-}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
       INDEX_DIR: "/app/indices"
-      MCP_HOST: "0.0.0.0"
-      MCP_PORT: "6767"
-      MCP_PATH: "/mcp"
