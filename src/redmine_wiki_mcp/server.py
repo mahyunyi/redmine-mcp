@@ -247,6 +247,28 @@ def _build_issue_commit_name(issue_id: int, subject: str) -> str:
     return f"Issue {int(issue_id)} - {subject}"
 
 
+def _build_issue_branch_tracker_segment(tracker_name: str) -> str:
+    words = str(tracker_name).split(" ")
+    normalized_words = [word.strip().lower().replace("technical", "tech") for word in words]
+    return "".join(normalized_words)
+
+
+def _build_issue_branch_subject_segment(subject: str) -> str:
+    slug = str(subject).strip().lower()
+    slug = re.sub(r"[ ]+", "-", slug)
+    slug = re.sub(r"[^-a-z0-9]", "", slug)
+    slug = re.sub(r"-+", "-", slug)
+    slug = re.sub(r"^-+", "", slug)
+    return slug
+
+
+def _build_issue_branch_name(tracker_name: str, issue_id: int, subject: str) -> str:
+    tracker_segment = _build_issue_branch_tracker_segment(tracker_name)
+    id_segment = str(int(issue_id))
+    subject_segment = _build_issue_branch_subject_segment(subject)
+    return "/".join([tracker_segment, id_segment, subject_segment])
+
+
 def _resolve_wiki_title_case_insensitive(project: str, title: str) -> Optional[str]:
     """
     Resolve a wiki title by case-insensitive match using the project wiki index.
@@ -400,12 +422,15 @@ def get_issue(
         raise RuntimeError("Unexpected Redmine response for issue lookup")
 
     resolved_id = _to_int(issue.get("id"), issue_id)
+    tracker_ref = _compact_named_ref(issue.get("tracker"))
+    tracker_name = str(tracker_ref.get("name") or "") if tracker_ref is not None else ""
     subject = str(issue.get("subject") or "").strip()
     description, description_truncated = _truncate(issue.get("description"), max_description_chars)
     result: dict[str, Any] = {
         "id": resolved_id,
         "subject": subject,
         "commit_name": _build_issue_commit_name(resolved_id, subject),
+        "branch_name": _build_issue_branch_name(tracker_name, resolved_id, subject),
         "description": description,
         "_description_truncated": description_truncated,
         "created_on": str(issue.get("created_on") or ""),
